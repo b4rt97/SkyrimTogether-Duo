@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <limits>
 #include <vector>
 
 namespace
@@ -273,5 +274,51 @@ TEST_CASE("Playback clock", "[client.playback_clock]")
 
         REQUIRE(clock.GetSnapshotInterval() == Approx(33.0));
         REQUIRE(clock.GetJitter() == Approx(0.0));
+    }
+}
+
+TEST_CASE("Playback clock recovers after interrupted or reordered delivery", "[client.playback_clock]")
+{
+    PlaybackClock clock;
+
+    SECTION("Resets the old interval when only one fresh snapshot remains")
+    {
+        REQUIRE(clock.AddSample(0.0, 1000));
+        REQUIRE(clock.AddSample(200.0, 1200));
+        REQUIRE(clock.GetSnapshotInterval() == Approx(200.0));
+
+        REQUIRE(clock.AddSample(4000.0, 5000));
+        REQUIRE(clock.GetSnapshotInterval() == Approx(PlaybackClock::cDefaultSnapshotInterval));
+        REQUIRE(clock.GetJitter() == Approx(0.0));
+
+        REQUIRE(clock.AddSample(4033.0, 5033));
+        REQUIRE(clock.GetSnapshotInterval() == Approx(33.0));
+    }
+
+    SECTION("Rejects an expired receive timestamp but accepts recent reordering")
+    {
+        REQUIRE(clock.AddSample(4000.0, 5000));
+        REQUIRE(clock.AddSample(4033.0, 5033));
+        REQUIRE_FALSE(clock.AddSample(500.0, 1500));
+        REQUIRE(clock.AddSample(3967.0, 4967));
+        REQUIRE(clock.GetSnapshotInterval() == Approx(33.0));
+        REQUIRE(clock.GetJitter() == Approx(0.0));
+    }
+
+    SECTION("Invalid times and backward frame times cannot corrupt playback")
+    {
+        const double cNaN = std::numeric_limits<double>::quiet_NaN();
+        const double cInfinity = std::numeric_limits<double>::infinity();
+        REQUIRE_FALSE(clock.AddSample(cNaN, 1000));
+        REQUIRE_FALSE(clock.AddSample(cInfinity, 1000));
+        REQUIRE_FALSE(clock.IsRunning());
+        REQUIRE(clock.AddSample(100.0, 1000));
+        REQUIRE(clock.Advance(133.0) == Approx(33.0));
+        const double cRenderTick = clock.GetRenderTick();
+        REQUIRE(clock.Advance(120.0) == Approx(0.0));
+        REQUIRE(clock.Advance(cNaN) == Approx(0.0));
+        REQUIRE(clock.Advance(cInfinity) == Approx(0.0));
+        REQUIRE(clock.GetRenderTick() == Approx(cRenderTick));
+        REQUIRE(clock.Advance(150.0) == Approx(17.0));
     }
 }

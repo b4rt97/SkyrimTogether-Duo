@@ -28,7 +28,7 @@
  */
 struct PlaybackClock
 {
-    // Returns false for a duplicate
+    // Returns false for a duplicate or an invalid/stale receive timestamp
     bool AddSample(double aArrivalTime, uint64_t aCaptureTick) noexcept;
     // Returns the time elapsed since the last call
     double Advance(double aNow) noexcept;
@@ -77,6 +77,7 @@ private:
     std::array<Sample, cMaxSamples> m_samples{};
     size_t m_sampleCount{0};
     size_t m_nextSample{0};
+    double m_latestArrivalTime{0.0};
 
     double m_minTransit{0.0};
     double m_jitter{0.0};

@@ -7,6 +7,14 @@
 
 bool PlaybackClock::AddSample(const double aArrivalTime, const uint64_t aCaptureTick) noexcept
 {
+    if (!std::isfinite(aArrivalTime))
+        return false;
+
+    const bool cIsFirstSample = !IsRunning();
+    // A late-dispatched message must not reopen an expired estimation window.
+    if (!cIsFirstSample && aArrivalTime < m_latestArrivalTime - cSampleWindow)
+        return false;
+
     // A duplicate carries no new timing information and would skew the interval estimate
     for (size_t i = 0; i < m_sampleCount; ++i)
     {
@@ -14,13 +22,13 @@ bool PlaybackClock::AddSample(const double aArrivalTime, const uint64_t aCapture
             return false;
     }
 
-    const bool cIsFirstSample = !IsRunning();
+    m_latestArrivalTime = cIsFirstSample ? aArrivalTime : std::max(m_latestArrivalTime, aArrivalTime);
 
     m_samples[m_nextSample] = {aArrivalTime, aCaptureTick};
     m_nextSample = (m_nextSample + 1) % cMaxSamples;
     m_sampleCount = std::min(m_sampleCount + 1, cMaxSamples);
 
-    UpdateEstimates(aArrivalTime);
+    UpdateEstimates(m_latestArrivalTime);
 
     if (cIsFirstSample)
     {
@@ -33,10 +41,10 @@ bool PlaybackClock::AddSample(const double aArrivalTime, const uint64_t aCapture
 
 double PlaybackClock::Advance(const double aNow) noexcept
 {
-    if (!IsRunning())
+    if (!IsRunning() || !std::isfinite(aNow) || aNow < m_lastAdvanceTime)
         return 0.0;
 
-    const double delta = std::max(aNow - m_lastAdvanceTime, 0.0);
+    const double delta = aNow - m_lastAdvanceTime;
     m_lastAdvanceTime = aNow;
 
     // The playback rate was picked to close the last error. A long frame must not carry the correction past it, or playback
@@ -65,8 +73,8 @@ double PlaybackClock::Advance(const double aNow) noexcept
 
 void PlaybackClock::UpdateEstimates(const double aNewestArrivalTime) noexcept
 {
-    std::array<double, cMaxSamples> transits;
-    std::array<uint64_t, cMaxSamples> captureTicks;
+    std::array<double, cMaxSamples> transits{};
+    std::array<uint64_t, cMaxSamples> captureTicks{};
     size_t count = 0;
     uint64_t oldestCaptureTick = std::numeric_limits<uint64_t>::max();
     uint64_t newestCaptureTick = 0;
@@ -96,6 +104,8 @@ void PlaybackClock::UpdateEstimates(const double aNewestArrivalTime) noexcept
     // Owners send at an even pace while their send rate holds, see RunLocalUpdates
     if (count >= 2)
         m_snapshotInterval = static_cast<double>(newestCaptureTick - oldestCaptureTick) / static_cast<double>(count - 1);
+    else
+        m_snapshotInterval = cDefaultSnapshotInterval; // Recover conservatively after a long connection gap.
 
     // The average takes seconds to notice the owner sending less often, e.g. an NPC leaving combat
     if (count > cRecentGaps)

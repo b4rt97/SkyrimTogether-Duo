@@ -64,7 +64,9 @@ PartyService::Party* PartyService::GetPlayerParty(Player* const apPlayer) noexce
     auto& inviterPartyComponent = apPlayer->GetParty();
     if (inviterPartyComponent.JoinedPartyId)
     {
-        return &m_parties[*inviterPartyComponent.JoinedPartyId];
+        auto itor = m_parties.find(*inviterPartyComponent.JoinedPartyId);
+        if (itor != m_parties.end())
+            return &itor.value();
     }
 
     return nullptr;
@@ -79,14 +81,14 @@ void PartyService::OnUpdate(const UpdateEvent& acEvent) noexcept
     // Only expire once every 10 seconds
     m_nextInvitationExpire = cCurrentTick + 10000;
 
-    auto view = m_world.view<PartyComponent>();
-    for (auto entity : view)
+    // PartyComponent belongs to Player, not to an ECS entity.
+    for (Player* pPlayer : m_world.GetPlayerManager())
     {
-        auto& partyComponent = view.get<PartyComponent>(entity);
+        auto& partyComponent = pPlayer->GetParty();
         auto itor = std::begin(partyComponent.Invitations);
         while (itor != std::end(partyComponent.Invitations))
         {
-            if (itor->second < cCurrentTick)
+            if (itor->second <= cCurrentTick)
             {
                 itor = partyComponent.Invitations.erase(itor);
             }
@@ -120,10 +122,11 @@ void PartyService::OnPartyCreate(const PacketEvent<PartyCreateRequest>& acPacket
         {
             for (Player* otherPlayer : m_world.GetPlayerManager())
             {
-                if (otherPlayer->GetId() != player->GetId())
+                if (otherPlayer != player && !IsPlayerInParty(otherPlayer))
                 {
                     party.Members.push_back(otherPlayer);
                     otherPlayer->GetParty().JoinedPartyId = partyId;
+                    otherPlayer->GetParty().Invitations.clear();
 
                     SendPartyJoinedEvent(party, otherPlayer);
                 }
@@ -149,9 +152,9 @@ void PartyService::OnPartyChangeLeader(const PacketEvent<PartyChangeLeaderReques
     }
 
     auto& inviterPartyComponent = player->GetParty();
-    if (inviterPartyComponent.JoinedPartyId) // Ensure not in party
+    if (Party* pParty = GetPlayerParty(player))
     {
-        Party& party = m_parties[*inviterPartyComponent.JoinedPartyId];
+        Party& party = *pParty;
         if (party.LeaderPlayerId == player->GetId())
         {
             for (auto& pPlayer : party.Members)
@@ -174,7 +177,7 @@ void PartyService::OnPartyKick(const PacketEvent<PartyKickRequest>& acPacket) no
     Player* const player = acPacket.pPlayer;
     Player* const pKick = m_world.GetPlayerManager().GetById(message.PartyMemberPlayerId);
 
-    spdlog::debug("[PartyService]: Received request to change party leader to {}", message.PartyMemberPlayerId);
+    spdlog::debug("[PartyService]: Received request to kick player {}", message.PartyMemberPlayerId);
 
     if (!pKick)
     {
@@ -182,11 +185,11 @@ void PartyService::OnPartyKick(const PacketEvent<PartyKickRequest>& acPacket) no
         return;
     }
 
-    auto& inviterPartyComponent = player->GetParty();
-    if (inviterPartyComponent.JoinedPartyId) // Ensure not in party
+    if (Party* pParty = GetPlayerParty(player))
     {
-        Party& party = m_parties[*inviterPartyComponent.JoinedPartyId];
-        if (party.LeaderPlayerId == player->GetId())
+        Party& party = *pParty;
+        if (party.LeaderPlayerId == player->GetId() &&
+            std::find(party.Members.begin(), party.Members.end(), pKick) != party.Members.end())
         {
             spdlog::debug("[PartyService]: Kicking player {} from party", pKick->GetId());
             RemovePlayerFromParty(pKick);
@@ -212,17 +215,20 @@ void PartyService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
 
     GameServer::Get()->SendToPlayers(notify, acEvent.pPlayer);
 
-    if (m_parties.size() == 1 && GameServer::Get()->AllowsAutoPartyJoin())
+    if (!IsPlayerInParty(acEvent.pPlayer) && m_parties.size() == 1 && GameServer::Get()->AllowsAutoPartyJoin())
     {
         for (Player* player : m_world.GetPlayerManager())
         {
-            if (IsPlayerInParty(player))
+            if (Party* pParty = GetPlayerParty(player))
             {
                 auto& playerPartyComponent = player->GetParty();
-                Party& party = m_parties[*playerPartyComponent.JoinedPartyId];
+                Party& party = *pParty;
 
                 party.Members.push_back(acEvent.pPlayer);
+                // A rejoining member may not have received stages relayed before disconnecting.
+                party.QuestStages.clear();
                 acEvent.pPlayer->GetParty().JoinedPartyId = *playerPartyComponent.JoinedPartyId;
+                acEvent.pPlayer->GetParty().Invitations.clear();
 
                 SendPartyJoinedEvent(party, acEvent.pPlayer);
 
@@ -262,8 +268,8 @@ void PartyService::OnPartyInvite(const PacketEvent<PartyInviteRequest>& acPacket
             return;
         }
 
-        auto& party = m_parties[*inviterPartyComponent.JoinedPartyId];
-        if (party.LeaderPlayerId != pInviter->GetId())
+        Party* pParty = GetPlayerParty(pInviter);
+        if (!pParty || pParty->LeaderPlayerId != pInviter->GetId())
         {
             spdlog::debug("[PartyService]: Inviter not party leader, cancelling invite.");
             return;
@@ -271,7 +277,7 @@ void PartyService::OnPartyInvite(const PacketEvent<PartyInviteRequest>& acPacket
 
         // Expire in 60 seconds
         const auto cExpiryTick = GameServer::Get()->GetTick() + 60000;
-        inviteePartyComponent.Invitations[pInviter] = cExpiryTick;
+        inviteePartyComponent.Invitations[pInviter->GetId()] = cExpiryTick;
 
         NotifyPartyInvite notification;
         notification.InviterId = pInviter->GetId();
@@ -298,8 +304,18 @@ void PartyService::OnPartyAcceptInvite(const PacketEvent<PartyAcceptInviteReques
         auto& selfPartyComponent = pSelf->GetParty();
 
         // Check if we have this invitation so people don't invite themselves
-        if (selfPartyComponent.Invitations.count(pInviter) == 0)
+        auto invitation = selfPartyComponent.Invitations.find(pInviter->GetId());
+        if (invitation == selfPartyComponent.Invitations.end())
             return;
+
+        if (invitation->second <= GameServer::Get()->GetTick())
+        {
+            selfPartyComponent.Invitations.erase(invitation);
+            return;
+        }
+
+        // Accept an invitation at most once.
+        selfPartyComponent.Invitations.erase(invitation);
 
         spdlog::debug("[PartyService]: Invite found, processing.");
         if (!inviterPartyComponent.JoinedPartyId) // Ensure inviter is in a party otherwise break
@@ -309,9 +325,9 @@ void PartyService::OnPartyAcceptInvite(const PacketEvent<PartyAcceptInviteReques
         }
 
         auto partyId = *inviterPartyComponent.JoinedPartyId;
-        Party& party = m_parties[partyId];
+        Party* pParty = GetPlayerParty(pInviter);
 
-        if (party.LeaderPlayerId != pInviter->GetId())
+        if (!pParty || pParty->LeaderPlayerId != pInviter->GetId())
         {
             spdlog::debug("[PartyService]: Inviter is not party leader. Cancelling.");
             return;
@@ -324,8 +340,11 @@ void PartyService::OnPartyAcceptInvite(const PacketEvent<PartyAcceptInviteReques
             return;
         }
 
+        Party& party = *pParty;
         party.Members.push_back(pSelf);
+        party.QuestStages.clear();
         selfPartyComponent.JoinedPartyId = partyId;
+        selfPartyComponent.Invitations.clear();
 
         spdlog::debug("[PartyService]: Added invitee to party, sending events");
         SendPartyJoinedEvent(party, pSelf);
@@ -349,14 +368,33 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
     auto* pPartyComponent = &apPlayer->GetParty();
     spdlog::debug("[PartyService]: Removing player from party.");
 
+    // Invitations from an old party must not be valid if its leader creates another party.
+    for (Player* pPlayer : m_world.GetPlayerManager())
+        pPlayer->GetParty().Invitations.erase(apPlayer->GetId());
+
     if (pPartyComponent->JoinedPartyId)
     {
         auto id = *pPartyComponent->JoinedPartyId;
 
-        Party& party = m_parties[id];
-        auto& members = party.Members;
+        auto partyIt = m_parties.find(id);
+        if (partyIt == m_parties.end())
+        {
+            pPartyComponent->JoinedPartyId.reset();
+            spdlog::warn("[PartyService]: Player {} references a missing party", apPlayer->GetId());
+            apPlayer->Send(NotifyPartyLeft{});
+            return;
+        }
 
-        members.erase(std::find(std::begin(members), std::end(members), apPlayer));
+        Party& party = partyIt.value();
+        auto& members = party.Members;
+        const auto memberIt = std::find(members.begin(), members.end(), apPlayer);
+        if (memberIt != members.end())
+            members.erase(memberIt);
+        else
+            spdlog::warn("[PartyService]: Player {} was not in its recorded party", apPlayer->GetId());
+
+        // Reset before broadcasting so other services see the current membership.
+        pPartyComponent->JoinedPartyId.reset();
 
         if (members.empty())
         {
@@ -366,14 +404,12 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
         {
             if (party.LeaderPlayerId == apPlayer->GetId())
             {
-                party.LeaderPlayerId = members.at(0)->GetId(); // Reassign party leader
+                party.LeaderPlayerId = members.front()->GetId(); // Reassign party leader
                 spdlog::debug("[PartyService]: Leader left, reassigned party leader to {}", party.LeaderPlayerId);
             }
             spdlog::debug("[PartyService]: Updating other party players of removal.");
             BroadcastPartyInfo(id);
         }
-
-        pPartyComponent->JoinedPartyId.reset();
 
         spdlog::debug("[PartyService]: Sending party left event to player.");
         NotifyPartyLeft leftMessage;
